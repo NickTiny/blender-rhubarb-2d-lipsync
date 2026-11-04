@@ -2,9 +2,12 @@ import bpy
 import subprocess
 import json
 import os
+import shutil
+import time
+import tempfile
 from pathlib import Path
 from platform import system
-from .core import get_target, debugger
+from .core import get_target, get_sound_strips, is_wav_complete, debugger
 
 
 class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
@@ -18,6 +21,16 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context: bpy.types.Context):
+        if not cls.poll_target(context):
+            return
+        rhubarb = context.window_manager.rhubarb_panel_settings
+        if not (rhubarb.sound_file or rhubarb.sound_file):
+            cls.poll_message_set(f"Select  Sound/Dialogue File")
+            return
+        return True
+
+    @classmethod
+    def poll_target(cls, context: bpy.types.Context):
         rhubarb = context.window_manager.rhubarb_panel_settings
         if rhubarb.obj_modes == "":
             cls.poll_message_set(f"Select a Target Type")
@@ -30,9 +43,6 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
             return
         if rhubarb.presets == "":
             cls.poll_message_set(f"Select an avaliable Property")
-            return
-        if not (rhubarb.sound_file or rhubarb.sound_file):
-            cls.poll_message_set(f"Select  Sound/Dialogue File")
             return
         return True
 
@@ -53,6 +63,17 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
         # ].interpolation = "CONSTANT"
 
     def modal(self, context, event):
+        if event.type == "ESC":
+            self.cleanup(context)
+            return {"CANCELLED"}
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+        result = self.step(context)
+        if result != {"PASS_THROUGH"}:
+            self.cleanup(context)
+        return result
+
+    def step(self, context):
         wm = context.window_manager
         rhubarb = wm.rhubarb_panel_settings
         target, obj = get_target(context)
@@ -83,15 +104,15 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
             self.rhubarb.poll()
 
             if self.rhubarb.returncode is not None:
-                wm.event_timer_remove(self._timer)
                 results = json.loads(stdout)
+                debugger(f"DEBUG cues={len(results['mouthCues'])} meta={results['metadata']} first={results['mouthCues'][:3]}")
                 fps = context.scene.render.fps
                 last_frame = 0
                 prev_pose = 0
 
                 # Logic for Armature or GPencil obj
                 for cue in results["mouthCues"]:
-                    frame_num = round(cue["start"] * fps) + rhubarb.start_frame
+                    frame_num = round(cue["start"] * fps) + self.start_frame
                     if frame_num - last_frame > self.hold_frame_threshold:
                         debugger(
                             "hold frame: {0}".format(
@@ -171,13 +192,11 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
             if fcurve.keyframe_points:
                 fcurve.keyframe_points[-1].interpolation = "CONSTANT"
 
-    def invoke(self, context, event):
+    def start_rhubarb(self, context, inputfile):
+        """Launches the Rhubarb process on inputfile. Returns False if it can't start."""
         preferences = context.preferences
         addon_prefs = preferences.addons[__package__].preferences
 
-        inputfile = bpy.path.abspath(
-            context.window_manager.rhubarb_panel_settings.sound_file
-        )
         dialogfile = bpy.path.abspath(
             context.window_manager.rhubarb_panel_settings.dialog_file
         )
@@ -199,9 +218,7 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
                 {"ERROR"},
                 f"Executable path is invalid, check addon preferences. \nRhubarb Executable not found at following path. \n{executable}.",
             )
-            return {"CANCELLED"}
-
-        # Lines that need to be excuted before the modal operator can go below this comment.
+            return False
 
         command = [
             executable,
@@ -218,19 +235,26 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
         if dialogfile:
             command.append("--dialogFile")
             command.append(dialogfile)
-        wm = context.window_manager
         self.rhubarb = subprocess.Popen(
             command, stdout=subprocess.PIPE, universal_newlines=True
         )
+        return True
 
+    def begin_modal(self, context):
         wm = context.window_manager
-        self._timer = wm.event_timer_add(2, window=context.window)
-
+        self._timer = wm.event_timer_add(1, window=context.window)
         wm.modal_handler_add(self)
-
         wm.progress_begin(0, 100)
-
         return {"RUNNING_MODAL"}
+
+    def invoke(self, context, event):
+        self.start_frame = context.window_manager.rhubarb_panel_settings.start_frame
+        inputfile = bpy.path.abspath(
+            context.window_manager.rhubarb_panel_settings.sound_file
+        )
+        if not self.start_rhubarb(context, inputfile):
+            return {"CANCELLED"}
+        return self.begin_modal(context)
 
     def execute(self, context):
         return self.invoke(context, None)
@@ -240,12 +264,99 @@ class RHUBARB_OT_Execute_Rhubarb_Lipsync(bpy.types.Operator):
         wm = context.window_manager
         wm.event_timer_remove(self._timer)
 
-    def cancel(self, context):
+    def cleanup(self, context):
         wm = context.window_manager
-        wm.event_timer_remove(self._timer)
+        if getattr(self, "_timer", None):
+            wm.event_timer_remove(self._timer)
+            self._timer = None
+        wm.progress_end()
+        process = getattr(self, "rhubarb", None)
+        if process and process.poll() is None:
+            process.terminate()
+        temp_dir = getattr(self, "temp_dir", None)
+        if temp_dir:
+            debugger(f"DEBUG kept {temp_dir}")  # shutil.rmtree(temp_dir, ignore_errors=True)
+            self.temp_dir = None
+
+    def cancel(self, context):
+        self.cleanup(context)
 
 
-classes = (RHUBARB_OT_Execute_Rhubarb_Lipsync,)
+class RHUBARB_OT_Execute_Sequencer_Lipsync(RHUBARB_OT_Execute_Rhubarb_Lipsync):
+    """Render the scene's sequencer audio over the scene frame range and run Rhubarb 2D Lipsync on it"""
+
+    bl_idname = "rhubarb.execute_sequencer_lipsync"
+    bl_label = "Rhubarb lipsync from Sequencer"
+
+    # Blender's default mixdown layout (stereo, 48 kHz, 16-bit). Setting mono or a
+    # custom rate produced silent files, and Rhubarb downmixes/resamples by itself.
+    mixdown_rate = 48000
+    mixdown_bytes_per_frame = 4
+    mixdown_timeout = 120
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context):
+        if not cls.poll_target(context):
+            return
+        if not get_sound_strips(context.scene):
+            cls.poll_message_set("Add a sound strip to the sequencer")
+            return
+        return True
+
+    def invoke(self, context, event):
+        scene = context.scene
+        self.rhubarb = None
+        self.start_frame = scene.frame_start
+        frame_count = scene.frame_end - scene.frame_start + 1
+        # Allow a small tolerance for rounding of the rendered length
+        self.expected_seconds = max(frame_count / scene.render.fps - 0.1, 0.0)
+        self.temp_dir = tempfile.mkdtemp(prefix="rhubarb_lipsync_")
+        self.audio_path = os.path.join(self.temp_dir, "sequencer_mixdown.wav")
+
+        # WAV (PCM, 16-bit) is the uncompressed format Rhubarb reads reliably.
+        try:
+            result = bpy.ops.sound.mixdown(
+                "EXEC_DEFAULT",
+                filepath=self.audio_path,
+                check_existing=False,
+                container="WAV",
+                codec="PCM",
+                format="S16",
+            )
+        except RuntimeError as ex:
+            self.report({"ERROR"}, f"Could not render sequencer audio: {ex}")
+            self.cleanup(context)
+            return {"CANCELLED"}
+        if result != {"FINISHED"}:
+            self.report({"ERROR"}, "Could not render sequencer audio")
+            self.cleanup(context)
+            return {"CANCELLED"}
+
+        # Blender writes the mixdown from a background thread that only progresses while
+        # this thread sleeps, so block here until the file covers the whole frame range.
+        deadline = time.time() + self.mixdown_timeout
+        while not is_wav_complete(
+            self.audio_path,
+            self.expected_seconds,
+            self.mixdown_rate,
+            self.mixdown_bytes_per_frame,
+        ):
+            if time.time() > deadline:
+                self.report({"ERROR"}, "Timed out rendering sequencer audio")
+                self.cleanup(context)
+                return {"CANCELLED"}
+            time.sleep(0.1)
+
+        if not self.start_rhubarb(context, self.audio_path):
+            self.cleanup(context)
+            return {"CANCELLED"}
+        return self.begin_modal(context)
+
+
+classes = (
+    RHUBARB_OT_Execute_Rhubarb_Lipsync,
+    RHUBARB_OT_Execute_Sequencer_Lipsync,
+)
 
 
 def register():
