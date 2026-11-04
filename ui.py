@@ -66,6 +66,11 @@ class RHUBARB_PT_Main_Panel(bpy.types.Panel):
         set_col.separator()
         set_col.operator(operator="rhubarb.execute_rhubarb_lipsync")
 
+        # Render the sequencer's audio over the scene frame range instead of a sound file
+        seq_col = layout.column()
+        seq_col.separator()
+        seq_col.operator(operator="rhubarb.execute_sequencer_lipsync", icon="SEQUENCE")
+
 
 classes = (RHUBARB_PT_Main_Panel,)
 

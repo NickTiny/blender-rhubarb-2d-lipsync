@@ -1,3 +1,6 @@
+import os
+import struct
+
 import bpy
 
 
@@ -92,3 +95,39 @@ def initilize_mouth_values(rig_settings):
 
 def debugger(msg):
     print(f"Blender Rhubarb Lip Sync: {msg}")
+
+
+def get_sound_strips(scene):
+    """Returns the un-muted sound strips of the scene's sequencer."""
+    sequence_editor = scene.sequence_editor
+    if not sequence_editor:
+        return []
+    return [
+        strip
+        for strip in sequence_editor.strips_all
+        if strip.type == "SOUND" and not strip.mute
+    ]
+
+
+def is_wav_complete(filepath, min_seconds, sample_rate, bytes_per_second_frame):
+    """Blender writes the sequencer mixdown asynchronously and keeps the WAV header
+    consistent with the partial data, so the header alone can't tell if writing is done.
+    The file is complete once its data chunk covers the expected duration."""
+    expected_bytes = int(min_seconds * sample_rate) * bytes_per_second_frame
+    try:
+        file_size = os.path.getsize(filepath)
+        with open(filepath, "rb") as file:
+            header = file.read(12)
+            if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return False
+            while True:
+                chunk = file.read(8)
+                if len(chunk) < 8:
+                    return False
+                chunk_id, chunk_size = struct.unpack("<4sI", chunk)
+                if chunk_id == b"data":
+                    available = min(chunk_size, file_size - file.tell())
+                    return available >= expected_bytes
+                file.seek(chunk_size + (chunk_size & 1), os.SEEK_CUR)
+    except OSError:
+        return False
